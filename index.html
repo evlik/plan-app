@@ -90,7 +90,7 @@ nav.tabs button.dirty span::after { content: ""; position: absolute; top: -2px; 
 details summary { cursor: pointer; }
 .tx { display: flex; align-items: baseline; gap: 8px; padding: 8px 0; border-top: 1px solid var(--line); cursor: pointer; }
 .tx:first-of-type { border-top: 0; }
-.tx .d { font-family: var(--mono); font-size: 12px; color: var(--muted); flex: none; width: 22px; }
+.tx .d { font-family: var(--mono); font-size: 12px; color: var(--muted); flex: none; min-width: 22px; }
 .tx .w { flex: 1; min-width: 0; overflow-wrap: anywhere; }
 .tx .a { font-family: var(--mono); font-size: 14px; flex: none; }
 .tx .a.inc { color: var(--accent); }
@@ -123,6 +123,8 @@ details summary { cursor: pointer; }
 .ferr { margin: 0 0 10px; font-size: 14px; }
 .mbtns { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-top: 10px; }
 .mbtns button { padding: 12px; font-size: 16px; }
+.fsheet textarea { width: 100%; padding: 10px 12px; border: 1px solid var(--line); border-radius: 10px; background: var(--bg); font: inherit; font-size: 15px; resize: vertical; }
+.mnote { display: block; margin-top: 4px; padding-left: 8px; border-left: 3px solid var(--accent-soft); font-size: 13px; color: var(--ink); opacity: .85; white-space: normal; }
 #syncForm { padding-top: 10px; }
 #syncForm input { width: 100%; padding: 10px 12px; border: 1px solid var(--line); border-radius: 10px; background: var(--bg); margin-bottom: 8px; }
 </style>
@@ -1219,12 +1221,16 @@ function listDebts() {
 				receivable: el.fields.some(f => /мені винні/i.test(f)),
 				paid: 0,
 				accrued: 0,
+				notes: [],
 			};
 			out.push(cur);
 		} else if (cur && PAYMENT_RE.test(line)) {
 			const v = line.match(PAYMENT_RE)[2];
 			if (v.startsWith("+")) cur.accrued += num(v.slice(1));
 			else cur.paid += num(v);
+			cur.lastIdx = i;
+		} else if (cur && el.kind === "note") {
+			cur.notes.push(el.text);
 			cur.lastIdx = i;
 		} else if (el.kind !== "blank") {
 			cur = null;
@@ -1297,7 +1303,13 @@ function moneyNow(R) {
 /** Parse @bills into schedule objects. */
 function listBills() {
 	const out = [];
+	let last = null;
 	for (const { idx, el } of sectionItems("bills")) {
+		if (el.kind === "note") {
+			if (last && last.lastIdx === idx - 1) { last.notes.push(el.text); last.lastIdx = idx; }
+			continue;
+		}
+		last = null;
 		if (el.kind !== "task" || el.sub || el.state === "dropped") continue;
 		const f = el.fields;
 		const amount = f.map(x => x.match(AMOUNT_FIELD_RE)).find(Boolean);
@@ -1315,7 +1327,9 @@ function listBills() {
 			optional: f.some(x => /^опційно/i.test(x)),
 			info: f.some(x => /^інфо/i.test(x)),
 			cat: cat ? cat.trim() : "Платежі",
+			lastIdx: idx, notes: [],
 		});
+		last = out[out.length - 1];
 	}
 	return out;
 }
@@ -1352,7 +1366,7 @@ function billRow(b, R) {
 	const when = left === 0 ? "сьогодні" : left === 1 ? "завтра" : left < 0 ? "прострочено" : `через ${left} дн`;
 	return `<div class="tx" data-bill="${b.idx}" data-billdate="${b.date}">
 		<span class="d">${d.getDate()}.${String(d.getMonth() + 1).padStart(2, "0")}</span>
-		<span class="w">${esc(b.name)} ${b.optional ? '<span class="chip">опційно</span>' : ""}${b.info ? '<span class="chip">інфо</span>' : ""}<br><span class="hint ${left <= 2 ? "warn" : ""}">${when}</span></span>
+		<span class="w">${esc(b.name)} ${b.optional ? '<span class="chip">опційно</span>' : ""}${b.info ? '<span class="chip">інфо</span>' : ""}<br><span class="hint ${left <= 2 ? "warn" : ""}">${when}</span>${b.notes && b.notes.length ? `<span class="mnote">${b.notes.map(esc).join("<br>")}</span>` : ""}</span>
 		<span class="a">${b.amount !== null ? fmt(b.amount, b.cur === R.base ? "" : b.cur) : b.info ? "" : "сума ?"}</span></div>`;
 }
 
@@ -1428,6 +1442,7 @@ function formSheet({ title, sub = "", fields, actions, validate = () => "" }) {
 				case "seg": return `<div class="fseg" role="radiogroup">${f.options.map(([ov, ol]) => `<label><input type="radio" name="${f.name}" value="${esc(ov)}" ${String(ov) === String(v) ? "checked" : ""}><span>${esc(ol)}</span></label>`).join("")}</div>`;
 				case "check": return `<label class="fcheck"><input type="checkbox" name="${f.name}" ${v ? "checked" : ""}><span>${esc(f.text || "")}</span></label>`;
 				case "info": return `<div class="hint">${f.html || esc(v)}</div>`;
+				case "textarea": return `<textarea id="${id(f)}" name="${f.name}" rows="3" placeholder="${esc(f.placeholder || "")}">${esc(v)}</textarea>`;
 				default:
 					return `<input id="${id(f)}" name="${f.name}" value="${esc(v)}" autocomplete="off" placeholder="${esc(f.placeholder || "")}">
 						${f.suggest && f.suggest.length ? `<div class="fquick">${f.suggest.map(s => `<button type="button" data-fset="${f.name}" data-fval="${esc(s)}">${esc(s)}</button>`).join("")}</div>` : ""}`;
@@ -1487,6 +1502,15 @@ function formSheet({ title, sub = "", fields, actions, validate = () => "" }) {
 		const first = form.querySelector(".famount input, input:not([type=radio]):not([type=checkbox]):not([type=date])");
 		setTimeout(() => first && first.focus(), 60);
 	});
+}
+
+/** Replace the "> " comment lines of a debt or bill (first..last) with the text of a form (one line per row). */
+function setItemNotes(first, last, text) {
+	for (let i = last; i > first; i--) if (parseLine(state.lines[i]).kind === "note") state.lines.splice(i, 1);
+	let end = first;
+	while (end + 1 < state.lines.length && PAYMENT_RE.test(state.lines[end + 1])) end++;
+	const notes = String(text || "").split(/\r?\n/).map(s => s.trim()).filter(Boolean).map(s => "> " + s);
+	state.lines.splice(end + 1, 0, ...notes);
 }
 
 /** Positive amount from a form value ("12,50" -> 12.5); NaN when not a positive number. */
@@ -1567,7 +1591,7 @@ async function debtForm(idx) {
 	const interest = f ? Math.round(f.interest * 100) / 100 : 0;
 	const res = await formSheet({
 		title: d.name,
-		sub: `лишилось <b>${esc(fmt(d.remaining, d.cur))}</b>${d.paid ? ` · сплачено ${esc(fmt(d.paid, d.cur))}` : ""}${d.receivable ? " · це мені винні" : ""}`,
+		sub: `лишилось <b>${esc(fmt(d.remaining, d.cur))}</b>${d.paid ? ` · сплачено ${esc(fmt(d.paid, d.cur))}` : ""}${d.receivable ? " · це мені винні" : ""}${d.notes.length ? `<div class="mnote">${d.notes.map(esc).join("<br>")}</div>` : ""}`,
 		fields: [
 			{ name: "kind", type: "seg", value: "pay", options: [["pay", d.receivable ? "Мені повернули" : "Платіж"], ["interest", "Банк нарахував відсотки"]] },
 			{ name: "amount", label: "Сума", type: "amount", value: "", cur: { name: "cur", value: d.cur, options: [d.cur] },
@@ -1615,6 +1639,7 @@ async function debtEditForm(idx = null) {
 			{ name: "per", type: "seg", value: d && d.rateMonthly ? "m" : "y", options: [["m", "на місяць"], ["y", "річних"]] },
 			{ name: "due", label: "Закрити до (необовʼязково)", type: "date", value: d && d.due ? d.due : "" },
 			{ name: "plan", label: "Планую платити на місяць (необовʼязково)", type: "number", value: d && d.plan ? String(d.plan) : "", placeholder: "1000" },
+			{ name: "note", label: "Коментар (видно в списку)", type: "textarea", value: d ? d.notes.join("\n") : "", placeholder: "умови, номер договору, про що домовились…" },
 		],
 		actions: [["save", d ? "Зберегти" : "Додати"]],
 		validate: (act, v) => (v.name ? "" : "Впиши назву") || needAmount(v) || (v.rate && !(num(v.rate) >= 0) ? "Відсоток — число" : "") || (v.plan && !(num(v.plan) > 0) ? "План — число" : ""),
@@ -1628,7 +1653,10 @@ async function debtEditForm(idx = null) {
 	if (v.dir === "in") fields.push("мені винні");
 	if (d) fields.push(...d.el.fields.filter(f => !known(f)));
 	const line = taskToLine({ kind: "task", sub: false, state: d ? d.el.state : "open", main: false, time: "", text: v.name.replace(/\|/g, "/"), fields });
-	mutate(() => { if (d) state.lines[d.idx] = line; else appendToSection("debts", "", line); });
+	mutate(() => {
+		if (d) { state.lines[d.idx] = line; setItemNotes(d.idx, d.lastIdx, v.note); }
+		else { const at = appendToSection("debts", "", line); setItemNotes(at, at, v.note); }
+	});
 	toast(d ? "Борг оновлено" : "Борг додано");
 }
 
@@ -1677,6 +1705,7 @@ async function billEditForm(idx = null) {
 			{ name: "cat", label: "Категорія", type: "text", value: b ? b.cat : "Платежі", suggest: categoryOptions(-1).slice(0, 6) },
 			{ name: "optional", type: "check", value: b ? b.optional : false, text: "Необовʼязковий (якщо будуть гроші)" },
 			{ name: "info", type: "check", value: b ? b.info : false, text: "Лише нагадування (платити нічого не треба)" },
+			{ name: "note", label: "Коментар (видно в календарі)", type: "textarea", value: b ? b.notes.join("\n") : "", placeholder: "з якої картки, номер рахунку, що входить…" },
 		],
 		actions: b ? [["save", "Зберегти"], ["delete", "Видалити", "danger"]] : [["save", "Додати"]],
 		validate: (act, v) => {
@@ -1691,7 +1720,7 @@ async function billEditForm(idx = null) {
 	if (!res) return;
 	if (res.act === "delete") {
 		if (!confirm(`Видалити платіж «${b.name}» з календаря? Уже записані оплати залишаться.`)) return;
-		return mutate(() => state.lines.splice(idx, 1));
+		return mutate(() => state.lines.splice(idx, b.lastIdx - idx + 1));
 	}
 	const v = res.values;
 	const fields = [];
@@ -1701,7 +1730,10 @@ async function billEditForm(idx = null) {
 	if (v.optional) fields.push("опційно");
 	if (v.info) fields.push("інфо");
 	const line = taskToLine({ kind: "task", sub: false, state: "open", main: false, time: "", text: v.name.replace(/\|/g, "/"), fields });
-	mutate(() => { if (b) state.lines[idx] = line; else appendToSection("bills", "", line); });
+	mutate(() => {
+		if (b) { state.lines[idx] = line; setItemNotes(idx, b.lastIdx, v.note); }
+		else { const at = appendToSection("bills", "", line); setItemNotes(at, at, v.note); }
+	});
 	toast(b ? "Платіж оновлено" : "Платіж додано в календар");
 }
 
@@ -1819,6 +1851,7 @@ function viewMoney() {
 		<div style="display:flex;justify-content:space-between;gap:8px"><span>${esc(x.name)}${x === first ? ' <span class="chip" style="background:var(--warn-soft);color:var(--warn)">гасити першим</span>' : ""}</span>
 		<span class="hint">${fmt(x.remaining, x.cur)}</span></div>
 		<div class="hint">${[rateText, x.due ? "до " + x.due : "", `сплачено ${fmt(x.paid)}`, x.accrued ? `відсотків додано ${fmt(x.accrued)}` : ""].filter(Boolean).join(" · ")}</div>
+		${x.notes.length ? `<div class="mnote">${x.notes.map(esc).join("<br>")}</div>` : ""}
 		<div class="bar"><i style="width:${x.total + x.accrued ? Math.round(x.paid / (x.total + x.accrued) * 100) : 0}%"></i></div>
 		${f && !x.receivable ? `<div class="hint" style="margin-top:6px">
 			<b>Відсотки ≈ ${fmt(f.interest, x.cur)} на місяць.</b> Платиш менше — борг росте.<br>
