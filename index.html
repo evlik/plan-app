@@ -100,6 +100,29 @@ details summary { cursor: pointer; }
 .kpis span { font-size: 12px; color: var(--muted); }
 .bar i.over { background: var(--warn); }
 .tips li { margin: 4px 0; font-size: 14px; }
+/* money forms */
+.fsheet { max-height: 88vh; overflow-y: auto; }
+.fhead { margin-bottom: 10px; }
+.ffield { margin-bottom: 12px; }
+.ffield[hidden] { display: none; }
+.flabel { display: block; font-size: 13px; color: var(--muted); margin-bottom: 4px; }
+.fsheet input, .fsheet select { width: 100%; padding: 11px 12px; border: 1px solid var(--line); border-radius: 10px; background: var(--bg); margin: 0; font-size: 16px; }
+.famount { display: flex; gap: 8px; }
+.famount input { font-size: 24px; font-weight: 600; font-family: var(--mono); flex: 1; min-width: 0; }
+.famount select { width: auto; flex: none; font-weight: 600; }
+.fquick { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
+.fquick button { border-radius: 16px; padding: 5px 12px; font-size: 14px; }
+.fseg { display: flex; gap: 0; border: 1px solid var(--line); border-radius: 10px; overflow: hidden; }
+.fseg label { flex: 1; }
+.fseg input { position: absolute; opacity: 0; width: 1px; height: 1px; }
+.fseg span { display: block; text-align: center; padding: 9px 6px; cursor: pointer; font-size: 14px; }
+.fseg input:checked + span { background: var(--accent); color: var(--bg); font-weight: 600; }
+.fseg input:focus-visible + span { outline: 2px solid var(--accent); outline-offset: -2px; }
+.fcheck { display: flex; gap: 10px; align-items: center; cursor: pointer; }
+.fcheck input { width: 20px; height: 20px; flex: none; accent-color: var(--accent); }
+.ferr { margin: 0 0 10px; font-size: 14px; }
+.mbtns { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-top: 10px; }
+.mbtns button { padding: 12px; font-size: 16px; }
 #syncForm { padding-top: 10px; }
 #syncForm input { width: 100%; padding: 10px 12px; border: 1px solid var(--line); border-radius: 10px; background: var(--bg); margin-bottom: 8px; }
 </style>
@@ -1333,29 +1356,6 @@ function billRow(b, R) {
 		<span class="a">${b.amount !== null ? fmt(b.amount, b.cur === R.base ? "" : b.cur) : b.info ? "" : "сума ?"}</span></div>`;
 }
 
-/** Tap on a bill: record the payment as an expense (amount editable). */
-async function payBill(idx, date) {
-	const b = listBills().find(x => x.idx === idx);
-	if (!b) return;
-	if (b.info) return toast("Це нагадування, платити нічого не треба");
-	const R = getRates();
-	const res = await editSheet(`${b.name} · ${date}`, b.amount !== null ? `${fileNum(b.amount)} ${b.cur}` : "",
-		[["pay", "Записати оплату"], ["edit", "Редагувати рядок"]], `сума, напр. 19.90 ${R.base}`);
-	if (!res) return;
-	if (res.act === "edit") {
-		const e2 = await editSheet("Рядок платежу", state.lines[idx], [["save", "Зберегти"], ["delete", "Видалити"]]);
-		if (!e2) return;
-		if (e2.act === "delete") return mutate(() => state.lines.splice(idx, 1));
-		if (parseLine(e2.value).kind === "task") mutate(() => { state.lines[idx] = e2.value.trim(); });
-		return;
-	}
-	const m = res.value.trim().match(/^(\d+(?:[.,]\d+)?)\s*([A-Za-z]{3})?$/);
-	if (!m) return toast("Вкажи суму, напр. 19.90");
-	const today = isoDate(new Date());
-	mutate(() => appendToSection("money", monthId(new Date()), moneyToLine({ date: today, amount: -num(m[1]), cur: (m[2] || b.cur || R.base).toUpperCase(), cat: b.cat, note: b.name })));
-	toast("Оплату записано");
-}
-
 /** Goals (and sub-goals) with a "ціна:" field: what must be saved and by when. */
 function goalCosts() {
 	const out = [];
@@ -1377,118 +1377,361 @@ function goalCosts() {
 	return out;
 }
 
-/** Bottom-sheet with one input; resolves {act, value} or null. */
-function editSheet(title, value, actions, placeholder = "") {
+/* ------------------------------------------------------------
+   Money forms: every money action is a sheet with real fields
+   (amount, currency, category, date, ...) instead of a typed line.
+   ------------------------------------------------------------ */
+
+/** Currencies offered in forms: base, everything with a rate, plus the usual three. */
+function currencyOptions(extra = []) {
+	const R = getRates();
+	return [...new Set([R.base, ...Object.keys(R.r), "EUR", "UAH", "USD", ...extra.filter(Boolean)])];
+}
+
+/** Categories offered in forms: this month's budget, then every category used in @money (most used first). */
+function categoryOptions(sign) {
+	const used = new Map();
+	for (const s of listSections().filter(x => x.type === "money")) {
+		for (let i = s.start + 1; i < s.end; i++) {
+			const t = parseMoney(state.lines[i]);
+			if (t && (sign === undefined || Math.sign(t.amount) === sign)) used.set(t.cat, (used.get(t.cat) || 0) + 1);
+		}
+	}
+	const budget = sign === 1 ? [] : budgetFor(monthId(state.cursor)).items.map(i => i.cat);
+	const fallback = sign === 1 ? ["Дохід"] : ["Їжа", "Звʼязок", "Борги"];
+	return [...new Set([...budget, ...[...used.entries()].sort((a, b) => b[1] - a[1]).map(([c]) => c), ...fallback])];
+}
+
+/**
+ * Bottom sheet with fields. fields: [{name, label, type, value, options, placeholder, hint, cur, suggest, quick, show}]
+ *   type: amount (with optional currency select `cur: {name, value, options}`), text, date, select, seg (buttons), check, number, info.
+ *   suggest: chips that put a value into a text field; quick: [[label, value]] buttons that set an amount.
+ *   show: (values) => bool, re-evaluated on every change (conditional fields).
+ * actions: [[key, label, style?]] — the first one is the main action (Enter). validate(act, values) returns "" or an error text.
+ * Resolves {act, values} or null (cancel / tap outside).
+ */
+function formSheet({ title, sub = "", fields, actions, validate = () => "" }) {
 	return new Promise(resolve => {
 		const bg = document.createElement("div");
 		bg.className = "sheet-bg";
-		bg.innerHTML = `<div class="sheet" role="dialog" aria-label="${esc(title)}">
-			<p style="margin-top:0"><b>${esc(title)}</b></p>
-			<input id="editSheetInput" value="${esc(value)}" placeholder="${esc(placeholder)}" enterkeyhint="done" autocomplete="off">
-			<div class="acts">${actions.map(([k, t]) => `<button data-act="${k}" ${k === "delete" ? 'style="color:var(--warn)"' : ""}>${esc(t)}</button>`).join("")}
-				<button data-act="close">Закрити</button></div>
-		</div>`;
-		document.body.appendChild(bg);
-		const input = bg.querySelector("input");
-		const done = res => { bg.remove(); resolve(res); };
+		const id = f => `ff_${f.name}`;
+		const control = f => {
+			const v = f.value ?? "";
+			switch (f.type) {
+				case "amount":
+					return `<div class="famount"><input id="${id(f)}" name="${f.name}" value="${esc(v)}" inputmode="decimal" autocomplete="off" placeholder="${esc(f.placeholder || "0")}">
+						${f.cur ? `<select name="${f.cur.name}" aria-label="Валюта">${f.cur.options.map(c => `<option ${c === f.cur.value ? "selected" : ""}>${esc(c)}</option>`).join("")}</select>` : ""}</div>
+						${f.quick && f.quick.length ? `<div class="fquick">${f.quick.map(([l, q]) => `<button type="button" data-fset="${f.name}" data-fval="${esc(q)}">${esc(l)}</button>`).join("")}</div>` : ""}`;
+				case "date": return `<input id="${id(f)}" type="date" name="${f.name}" value="${esc(v)}">`;
+				case "number": return `<input id="${id(f)}" name="${f.name}" value="${esc(v)}" inputmode="decimal" autocomplete="off" placeholder="${esc(f.placeholder || "")}">`;
+				case "select": return `<select id="${id(f)}" name="${f.name}">${f.options.map(([ov, ol]) => `<option value="${esc(ov)}" ${String(ov) === String(v) ? "selected" : ""}>${esc(ol)}</option>`).join("")}</select>`;
+				case "seg": return `<div class="fseg" role="radiogroup">${f.options.map(([ov, ol]) => `<label><input type="radio" name="${f.name}" value="${esc(ov)}" ${String(ov) === String(v) ? "checked" : ""}><span>${esc(ol)}</span></label>`).join("")}</div>`;
+				case "check": return `<label class="fcheck"><input type="checkbox" name="${f.name}" ${v ? "checked" : ""}><span>${esc(f.text || "")}</span></label>`;
+				case "info": return `<div class="hint">${f.html || esc(v)}</div>`;
+				default:
+					return `<input id="${id(f)}" name="${f.name}" value="${esc(v)}" autocomplete="off" placeholder="${esc(f.placeholder || "")}">
+						${f.suggest && f.suggest.length ? `<div class="fquick">${f.suggest.map(s => `<button type="button" data-fset="${f.name}" data-fval="${esc(s)}">${esc(s)}</button>`).join("")}</div>` : ""}`;
+			}
+		};
+		bg.innerHTML = `<form class="sheet fsheet" role="dialog" aria-label="${esc(title)}" novalidate>
+			<div class="fhead"><b>${esc(title)}</b>${sub ? `<div class="hint">${sub}</div>` : ""}</div>
+			${fields.map(f => `<div class="ffield" data-fname="${f.name}">${f.label ? `<label class="flabel" for="${id(f)}">${esc(f.label)}</label>` : ""}${control(f)}${f.hint ? `<div class="hint">${esc(f.hint)}</div>` : ""}</div>`).join("")}
+			<div class="ferr warn" hidden></div>
+			<div class="acts">${actions.map(([k, l, style], i) => `<button type="${i === 0 ? "submit" : "button"}" data-act="${k}" class="${i === 0 ? "primary" : ""}" ${style === "danger" ? 'style="color:var(--warn)"' : ""}>${esc(l)}</button>`).join("")}
+				<button type="button" data-act="close">Скасувати</button></div>
+		</form>`;
+		const form = bg.querySelector("form");
+		const values = () => {
+			const out = {};
+			for (const el of form.elements) {
+				if (!el.name) continue;
+				if (el.type === "checkbox") out[el.name] = el.checked;
+				else if (el.type === "radio") { if (el.checked) out[el.name] = el.value; }
+				else out[el.name] = el.value.trim();
+			}
+			return out;
+		};
+		const refresh = () => {
+			const v = values();
+			for (const f of fields) if (f.show) form.querySelector(`[data-fname="${f.name}"]`).hidden = !f.show(v);
+		};
+		const finish = res => { bg.remove(); document.removeEventListener("keydown", onKey); resolve(res); };
+		const run = act => {
+			if (act === "close") return finish(null);
+			const v = values();
+			const err = validate(act, v);
+			const box = form.querySelector(".ferr");
+			if (err) { box.textContent = err; box.hidden = false; return; }
+			finish({ act, values: v });
+		};
+		const onKey = e => { if (e.key === "Escape") finish(null); };
+		form.addEventListener("submit", e => { e.preventDefault(); run(actions[0][0]); });
+		form.addEventListener("change", refresh);
+		form.addEventListener("input", () => { form.querySelector(".ferr").hidden = true; });
 		bg.addEventListener("click", e => {
-			if (e.target === bg) return done(null);
-			const act = e.target.closest("[data-act]")?.dataset.act;
-			if (act) done(act === "close" ? null : { act, value: input.value });
+			if (e.target === bg) return finish(null);
+			const set = e.target.closest("[data-fset]");
+			if (set) {
+				const input = form.elements[set.dataset.fset];
+				input.value = set.dataset.fval;
+				input.dispatchEvent(new Event("input", { bubbles: true }));
+				refresh();
+				return;
+			}
+			const b = e.target.closest("button[data-act]");
+			if (b && b.type !== "submit") run(b.dataset.act);
 		});
-		input.addEventListener("keydown", e => { if (e.key === "Enter") done({ act: actions[0][0], value: input.value }); });
-		setTimeout(() => input.focus(), 50);
+		document.addEventListener("keydown", onKey);
+		document.body.appendChild(bg);
+		refresh();
+		const first = form.querySelector(".famount input, input:not([type=radio]):not([type=checkbox]):not([type=date])");
+		setTimeout(() => first && first.focus(), 60);
 	});
 }
 
-/** Edit or delete one transaction line. */
-async function editTransaction(idx) {
-	const res = await editSheet("Запис", state.lines[idx], [["save", "Зберегти"], ["delete", "Видалити"]]);
-	if (!res) return;
-	if (res.act === "delete") return mutate(() => state.lines.splice(idx, 1));
-	const t = parseMoney(res.value.trim());
-	if (!t) return toast("Формат: 2026-11-19 -350 UAH Категорія | опис");
-	mutate(() => { state.lines[idx] = moneyToLine(t); });
+/** Positive amount from a form value ("12,50" -> 12.5); NaN when not a positive number. */
+function formAmount(v) {
+	const n = num(String(v || "").replace(/\s/g, ""));
+	return n > 0 ? n : NaN;
 }
 
-/** Change or remove a budget category for the current month. */
-async function editBudget(cat) {
-	const mid = monthId(state.cursor), R = getRates();
-	const item = budgetFor(mid).items.find(i => i.cat === cat);
-	const res = await editSheet(`Бюджет: ${cat}`, item ? `${fileNum(item.limit)}${item.cur ? " " + item.cur : ""}` : "", [["save", "Зберегти"], ["delete", "Прибрати"]], `ліміт, напр. 6000 або 200 ${R.base === "EUR" ? "USD" : "EUR"}`);
+/** Common validation: the "amount" field must be a positive number. */
+function needAmount(v, field = "amount") {
+	return Number.isFinite(formAmount(v[field])) ? "" : "Вкажи суму більше нуля";
+}
+
+/** Add (idx = null) or edit (idx) a transaction: type, amount, currency, category, note, date. */
+async function txForm(idx = null, sign = -1) {
+	const R = getRates();
+	const t = idx != null ? parseMoney(state.lines[idx]) : null;
+	const mid = monthId(state.cursor);
+	const defDate = monthId(new Date()) === mid ? isoDate(new Date()) : `${mid}-01`;
+	const s = t ? Math.sign(t.amount) || -1 : sign;
+	const res = await formSheet({
+		title: t ? "Запис" : s > 0 ? "Дохід" : "Витрата",
+		fields: [
+			{ name: "kind", type: "seg", value: s > 0 ? "in" : "out", options: [["out", "Витрата"], ["in", "Дохід"]] },
+			{ name: "amount", label: "Сума", type: "amount", value: t ? fileNum(Math.abs(t.amount)) : "", cur: { name: "cur", value: t ? t.cur : R.base, options: currencyOptions(t ? [t.cur] : []) } },
+			{ name: "cat", label: "Категорія", type: "text", value: t ? t.cat : "", placeholder: "Їжа, Звʼязок, Борги…", suggest: categoryOptions(s).slice(0, 8) },
+			{ name: "note", label: "Опис", type: "text", value: t ? t.note : "", placeholder: "Lidl, Telia, зарплата… (необовʼязково)" },
+			{ name: "date", label: "Дата", type: "date", value: t ? t.date : defDate },
+		],
+		actions: t ? [["save", "Зберегти"], ["delete", "Видалити", "danger"]] : [["save", "Додати"]],
+		validate: (act, v) => act === "delete" ? "" : needAmount(v) || (v.cat ? "" : "Обери або впиши категорію") || (/^\d{4}-\d{2}-\d{2}$/.test(v.date) ? "" : "Вкажи дату"),
+	});
 	if (!res) return;
-	const m = res.value.trim().match(/^(\d+(?:[.,]\d+)?)\s*([A-Za-z]{3})?$/);
-	if (res.act === "save" && !m) return toast("Вкажи суму, напр. 6000");
+	if (res.act === "delete") {
+		if (!confirm("Видалити цей запис?")) return;
+		return mutate(() => state.lines.splice(idx, 1));
+	}
+	const v = res.values;
+	const line = moneyToLine({ date: v.date, amount: formAmount(v.amount) * (v.kind === "in" ? 1 : -1), cur: v.cur, cat: v.cat.replace(/\|/g, "/"), note: v.note.replace(/\|/g, "/") });
+	mutate(() => {
+		if (idx != null) state.lines.splice(idx, 1);
+		appendToSection("money", v.date.slice(0, 7), line);   // the month section follows the date
+	});
+	toast(idx != null ? "Збережено" : "Записано");
+}
+
+/** Change, add or remove a budget category of the current month. */
+async function budgetForm(cat = null) {
+	const mid = monthId(state.cursor), R = getRates();
+	const item = cat ? budgetFor(mid).items.find(i => i.cat === cat) : null;
+	const res = await formSheet({
+		title: cat ? `Бюджет: ${cat}` : "Нова категорія бюджету",
+		sub: `${MONTHS[state.cursor.getMonth()]} ${state.cursor.getFullYear()}`,
+		fields: [
+			...(cat ? [] : [{ name: "cat", label: "Категорія", type: "text", placeholder: "Їжа", suggest: categoryOptions(-1).filter(c => !budgetFor(mid).items.some(i => i.cat === c)).slice(0, 8) }]),
+			{ name: "amount", label: "Ліміт на місяць", type: "amount", value: item ? fileNum(item.limit) : "", cur: { name: "cur", value: item && item.cur ? item.cur : R.base, options: currencyOptions(item ? [item.cur] : []) } },
+		],
+		actions: cat ? [["save", "Зберегти"], ["delete", "Прибрати", "danger"]] : [["save", "Додати"]],
+		validate: (act, v) => act === "delete" ? "" : needAmount(v) || (cat || v.cat ? "" : "Впиши назву категорії"),
+	});
+	if (!res) return;
+	const v = res.values, name = (cat || v.cat).replace(/\s+\d.*$/, "").trim();
 	mutate(() => {
 		ensureOwnBudget(mid);
-		const own = budgetFor(mid).items.find(i => i.cat === cat);
+		const own = budgetFor(mid).items.find(i => i.cat === name);
 		if (res.act === "delete") { if (own) state.lines.splice(own.idx, 1); return; }
-		const line = `${cat} ${fileNum(num(m[1]))}${m[2] ? " " + m[2].toUpperCase() : ""}`;
+		const line = `${name} ${fileNum(formAmount(v.amount))}${v.cur !== R.base ? " " + v.cur : ""}`;
 		if (own) state.lines[own.idx] = line;
 		else appendToSection("budget", mid, line);
 	});
 }
 
-/** Debt menu: record a payment, edit the line, or delete the debt. */
-async function debtActions(idx) {
+/** Debt: record a payment (part or all), add interest, or open the debt editor. */
+async function debtForm(idx) {
 	const d = listDebts().find(x => x.idx === idx);
 	if (!d) return;
-	const res = await editSheet(`${d.name}: лишилось ${fmt(d.remaining, d.cur)}`, "",
-		[["pay", "Записати"], ["edit", "Редагувати рядок"], ["delete", "Видалити борг"]], `платіж, ${d.cur}; «+сума» — нараховані відсотки`);
+	const f = debtForecast(d);
+	const interest = f ? Math.round(f.interest * 100) / 100 : 0;
+	const res = await formSheet({
+		title: d.name,
+		sub: `лишилось <b>${esc(fmt(d.remaining, d.cur))}</b>${d.paid ? ` · сплачено ${esc(fmt(d.paid, d.cur))}` : ""}${d.receivable ? " · це мені винні" : ""}`,
+		fields: [
+			{ name: "kind", type: "seg", value: "pay", options: [["pay", d.receivable ? "Мені повернули" : "Платіж"], ["interest", "Банк нарахував відсотки"]] },
+			{ name: "amount", label: "Сума", type: "amount", value: "", cur: { name: "cur", value: d.cur, options: [d.cur] },
+				quick: [[`Повністю ${fmt(d.remaining)}`, fileNum(d.remaining)], ...(interest ? [[`Відсотки за місяць ≈ ${fmt(interest)}`, fileNum(interest)]] : []), ...(d.plan ? [[`За планом ${fmt(d.plan)}`, fileNum(d.plan)]] : [])] },
+			{ name: "date", label: "Дата", type: "date", value: isoDate(new Date()) },
+			{ name: "cash", type: "check", value: true, text: d.receivable ? "Записати як дохід у «Гроші»" : "Записати як витрату в «Гроші» (категорія «Борги»)", show: v => v.kind === "pay" },
+		],
+		actions: [["save", "Записати"], ["edit", "Редагувати борг"], ["delete", "Видалити борг", "danger"]],
+		validate: (act, v) => act === "save" ? needAmount(v) || (/^\d{4}-\d{2}-\d{2}$/.test(v.date) ? "" : "Вкажи дату") : "",
+	});
 	if (!res) return;
-	if (res.act === "edit") {
-		const e2 = await editSheet("Рядок боргу", state.lines[idx], [["save", "Зберегти"]]);
-		if (e2 && parseLine(e2.value).kind === "task") mutate(() => { state.lines[idx] = e2.value.trim(); });
-		return;
-	}
+	if (res.act === "edit") return debtEditForm(idx);
 	if (res.act === "delete") {
-		if (!confirm(`Видалити «${d.name}» разом із платежами?`)) return;
+		if (!confirm(`Видалити «${d.name}» разом з усіма платежами? Цього не можна скасувати (лише через історію на GitHub).`)) return;
 		return mutate(() => state.lines.splice(d.idx, d.lastIdx - d.idx + 1));
 	}
-	const raw = res.value.trim();
-	const isInterest = raw.startsWith("+");
-	const amount = num(raw.replace(/^\+/, ""));
-	if (!(amount > 0)) return toast("Вкажи суму платежу");
-	const today = isoDate(new Date());
-	if (isInterest) {
-		mutate(() => state.lines.splice(d.lastIdx + 1, 0, `  ${today} +${fileNum(amount)} ${d.cur} відсотки`));
+	const v = res.values, amount = formAmount(v.amount);
+	if (v.kind === "interest") {
+		mutate(() => state.lines.splice(d.lastIdx + 1, 0, `  ${v.date} +${fileNum(amount)} ${d.cur} відсотки`));
 		return toast(`Борг виріс до ${fmt(d.remaining + amount, d.cur)}`);
 	}
+	if (amount > d.remaining + 0.005 && !confirm(`Сума більша за залишок (${fmt(d.remaining, d.cur)}). Все одно записати?`)) return;
+	const closed = d.remaining - amount <= 0.005;
 	mutate(() => {
-		state.lines.splice(d.lastIdx + 1, 0, `  ${today} ${fileNum(amount)} ${d.cur}`);
-		if (d.remaining - amount <= 0.005) state.lines[d.idx] = taskToLine({ ...d.el, state: "done" });
-		// a payment is also real cash flow: money out for my debts, money in when someone pays me back
-		appendToSection("money", monthId(new Date()), moneyToLine({ date: today, amount: d.receivable ? amount : -amount, cur: d.cur, cat: "Борги", note: d.name }));
+		state.lines.splice(d.lastIdx + 1, 0, `  ${v.date} ${fileNum(amount)} ${d.cur}`);
+		if (closed) state.lines[d.idx] = taskToLine({ ...d.el, state: "done" });
+		if (v.cash) appendToSection("money", v.date.slice(0, 7), moneyToLine({ date: v.date, amount: d.receivable ? amount : -amount, cur: d.cur, cat: "Борги", note: d.name }));
 	});
-	toast(d.remaining - amount <= 0.005 ? "Борг закрито 🎉" : `Лишилось ${fmt(d.remaining - amount, d.cur)}`);
+	toast(closed ? "Борг закрито 🎉" : `Записано. Лишилось ${fmt(d.remaining - amount, d.cur)}`);
 }
 
-/** Handle quick-add forms of the Money tab (transaction, budget category, debt). */
-function submitMoneyForm(form) {
-	const input = form.querySelector("input"), value = input.value.trim();
-	if (!value) return;
-	const R = getRates(), mid = monthId(state.cursor);
-	const kind = form.dataset.money;
-	if (kind === "tx") {
-		// date: today when looking at the current month, otherwise the 1st of the shown month
-		const date = monthId(new Date()) === mid ? isoDate(new Date()) : `${mid}-01`;
-		const t = moneyFromInput(value, R.base, date);
-		if (!t) return toast("Почни з суми: 350 Їжа Сільпо");
-		mutate(() => appendToSection("money", mid, moneyToLine(t)));
-	} else if (kind === "budget") {
-		const m = value.match(BUDGET_RE);
-		if (!m) return toast("Формат: Їжа 6000");
-		mutate(() => { ensureOwnBudget(mid); appendToSection("budget", mid, `${m[1].trim()} ${fileNum(num(m[2]))}${m[3] ? " " + m[3] : ""}`); });
-	} else if (kind === "bill") {
-		const t = taskFromInput(value);
-		if (!t.fields.some(f => /^(щомісяця\s+\d|кожні\s+\d|разово\s+\d)/.test(f))) return toast("Додай розклад: щомісяця 25 / кожні 31 дн з 2026-11-10 / разово 2026-12-11");
-		mutate(() => appendToSection("bills", "", taskToLine(t)));
-	} else if (kind === "debt") {
-		const t = taskFromInput(value);
-		if (!t.fields.some(f => AMOUNT_FIELD_RE.test(f))) return toast("Формат: Назва | 500 USD | 20% | до 2027-01-01");
-		mutate(() => appendToSection("debts", "", taskToLine(t)));
+/** Add (idx = null) or edit a debt with fields; fields the form does not know are kept as they were. */
+async function debtEditForm(idx = null) {
+	const R = getRates();
+	const d = idx != null ? listDebts().find(x => x.idx === idx) : null;
+	const known = f => AMOUNT_FIELD_RE.test(f) || /^\d+(?:[.,]\d+)?\s*%/.test(f) || DUE_FIELD_RE.test(f) || /^план:/i.test(f) || /мені винні/i.test(f);
+	const res = await formSheet({
+		title: d ? "Редагувати борг" : "Новий борг",
+		fields: [
+			{ name: "name", label: "Назва", type: "text", value: d ? d.name : "", placeholder: "Кредитка, Друг…" },
+			{ name: "dir", type: "seg", value: d && d.receivable ? "in" : "out", options: [["out", "Я винен"], ["in", "Мені винні"]] },
+			{ name: "amount", label: d ? "Початкова сума боргу" : "Сума боргу", type: "amount", value: d ? fileNum(d.total) : "", cur: { name: "cur", value: d ? d.cur : R.base, options: currencyOptions(d ? [d.cur] : []) },
+				hint: d ? "платежі й відсотки рахуються окремо, їх не треба віднімати тут" : "" },
+			{ name: "rate", label: "Відсоток (порожньо — без відсотків)", type: "number", value: d && d.rate !== null ? String(d.rate) : "", placeholder: "3.5" },
+			{ name: "per", type: "seg", value: d && d.rateMonthly ? "m" : "y", options: [["m", "на місяць"], ["y", "річних"]] },
+			{ name: "due", label: "Закрити до (необовʼязково)", type: "date", value: d && d.due ? d.due : "" },
+			{ name: "plan", label: "Планую платити на місяць (необовʼязково)", type: "number", value: d && d.plan ? String(d.plan) : "", placeholder: "1000" },
+		],
+		actions: [["save", d ? "Зберегти" : "Додати"]],
+		validate: (act, v) => (v.name ? "" : "Впиши назву") || needAmount(v) || (v.rate && !(num(v.rate) >= 0) ? "Відсоток — число" : "") || (v.plan && !(num(v.plan) > 0) ? "План — число" : ""),
+	});
+	if (!res) return;
+	const v = res.values;
+	const fields = [`${fileNum(formAmount(v.amount))} ${v.cur}`];
+	if (v.rate) fields.push(`${fileNum(num(v.rate))}%${v.per === "m" ? " міс" : ""}`);
+	if (v.due) fields.push(`до ${v.due}`);
+	if (v.plan) fields.push(`план: ${fileNum(num(v.plan))}`);
+	if (v.dir === "in") fields.push("мені винні");
+	if (d) fields.push(...d.el.fields.filter(f => !known(f)));
+	const line = taskToLine({ kind: "task", sub: false, state: d ? d.el.state : "open", main: false, time: "", text: v.name.replace(/\|/g, "/"), fields });
+	mutate(() => { if (d) state.lines[d.idx] = line; else appendToSection("debts", "", line); });
+	toast(d ? "Борг оновлено" : "Борг додано");
+}
+
+/** Tap on a bill: record the payment with fields, or edit the bill. */
+async function payBill(idx, date) {
+	const b = listBills().find(x => x.idx === idx);
+	if (!b) return;
+	if (b.info) {
+		const r = await formSheet({ title: b.name, sub: `${esc(date)} · це нагадування, платити нічого не треба`, fields: [], actions: [["edit", "Редагувати"]] });
+		if (r) billEditForm(idx);
+		return;
 	}
-	requestAnimationFrame(() => document.querySelector(`form[data-money="${kind}"] input`)?.focus());
+	const R = getRates();
+	const res = await formSheet({
+		title: b.name,
+		sub: `за розкладом ${esc(date)}${b.optional ? " · необовʼязковий" : ""}`,
+		fields: [
+			{ name: "amount", label: "Сплачено", type: "amount", value: b.amount !== null ? fileNum(b.amount) : "", cur: { name: "cur", value: b.cur || R.base, options: currencyOptions([b.cur]) } },
+			{ name: "date", label: "Дата оплати", type: "date", value: isoDate(new Date()) },
+		],
+		actions: [["pay", "Записати оплату"], ["edit", "Редагувати платіж"]],
+		validate: (act, v) => act === "pay" ? needAmount(v) : "",
+	});
+	if (!res) return;
+	if (res.act === "edit") return billEditForm(idx);
+	const v = res.values;
+	mutate(() => appendToSection("money", v.date.slice(0, 7), moneyToLine({ date: v.date, amount: -formAmount(v.amount), cur: v.cur, cat: b.cat, note: b.name })));
+	toast("Оплату записано");
+}
+
+/** Add (idx = null) or edit a recurring payment: name, amount, schedule, category, flags. */
+async function billEditForm(idx = null) {
+	const R = getRates();
+	const b = idx != null ? listBills().find(x => x.idx === idx) : null;
+	const sched = b ? (b.monthly ? "monthly" : b.every ? "every" : "once") : "monthly";
+	const res = await formSheet({
+		title: b ? "Редагувати платіж" : "Новий платіж",
+		fields: [
+			{ name: "name", label: "Назва", type: "text", value: b ? b.name : "", placeholder: "Telia, кредит, підписка…" },
+			{ name: "amount", label: "Сума (порожньо — невідома)", type: "amount", value: b && b.amount !== null ? fileNum(b.amount) : "", cur: { name: "cur", value: b && b.cur ? b.cur : R.base, options: currencyOptions(b ? [b.cur] : []) } },
+			{ name: "sched", label: "Коли", type: "seg", value: sched, options: [["monthly", "Щомісяця"], ["every", "Кожні N днів"], ["once", "Один раз"]] },
+			{ name: "day", label: "Число місяця", type: "number", value: b && b.monthly ? String(b.monthly) : "", placeholder: "25", show: v => v.sched === "monthly" },
+			{ name: "days", label: "Кожні скільки днів", type: "number", value: b && b.every ? String(b.every.days) : "31", show: v => v.sched === "every" },
+			{ name: "from", label: "Від дати (перша оплата)", type: "date", value: b && b.every ? b.every.from : isoDate(new Date()), show: v => v.sched === "every" },
+			{ name: "once", label: "Дата", type: "date", value: b && b.once ? b.once : isoDate(new Date()), show: v => v.sched === "once" },
+			{ name: "cat", label: "Категорія", type: "text", value: b ? b.cat : "Платежі", suggest: categoryOptions(-1).slice(0, 6) },
+			{ name: "optional", type: "check", value: b ? b.optional : false, text: "Необовʼязковий (якщо будуть гроші)" },
+			{ name: "info", type: "check", value: b ? b.info : false, text: "Лише нагадування (платити нічого не треба)" },
+		],
+		actions: b ? [["save", "Зберегти"], ["delete", "Видалити", "danger"]] : [["save", "Додати"]],
+		validate: (act, v) => {
+			if (act === "delete") return "";
+			if (!v.name) return "Впиши назву";
+			if (v.amount && !Number.isFinite(formAmount(v.amount))) return "Сума — число більше нуля";
+			if (v.sched === "monthly" && !(Number(v.day) >= 1 && Number(v.day) <= 31)) return "Число місяця від 1 до 31";
+			if (v.sched === "every" && !(Number(v.days) >= 1)) return "Вкажи кількість днів";
+			return "";
+		},
+	});
+	if (!res) return;
+	if (res.act === "delete") {
+		if (!confirm(`Видалити платіж «${b.name}» з календаря? Уже записані оплати залишаться.`)) return;
+		return mutate(() => state.lines.splice(idx, 1));
+	}
+	const v = res.values;
+	const fields = [];
+	if (v.amount) fields.push(`${fileNum(formAmount(v.amount))} ${v.cur}`);
+	fields.push(v.sched === "monthly" ? `щомісяця ${Number(v.day)}` : v.sched === "every" ? `кожні ${Math.round(Number(v.days))} дн з ${v.from}` : `разово ${v.once}`);
+	if (v.cat && v.cat !== "Платежі") fields.push(`кат: ${v.cat.replace(/\|/g, "/")}`);
+	if (v.optional) fields.push("опційно");
+	if (v.info) fields.push("інфо");
+	const line = taskToLine({ kind: "task", sub: false, state: "open", main: false, time: "", text: v.name.replace(/\|/g, "/"), fields });
+	mutate(() => { if (b) state.lines[idx] = line; else appendToSection("bills", "", line); });
+	toast(b ? "Платіж оновлено" : "Платіж додано в календар");
+}
+
+/** Add (idx = null) or update an account balance: name, amount, currency, date, credit limit flag. */
+async function accountForm(idx = null) {
+	const R = getRates();
+	const a = idx != null ? listAccounts().find(x => x.idx === idx) : null;
+	const res = await formSheet({
+		title: a ? a.name : "Новий рахунок",
+		sub: a ? "впиши залишок, який зараз показує банк або гаманець" : "",
+		fields: [
+			...(a ? [] : [{ name: "name", label: "Назва", type: "text", placeholder: "Monobank, Готівка…" }]),
+			{ name: "amount", label: "Залишок зараз", type: "amount", value: a ? fileNum(a.amount) : "", cur: { name: "cur", value: a ? a.cur : R.base, options: currencyOptions(a ? [a.cur] : []) } },
+			{ name: "date", label: "Станом на", type: "date", value: isoDate(new Date()) },
+			{ name: "credit", type: "check", value: a ? a.credit : false, text: "Це кредитний ліміт (не мої гроші)" },
+		],
+		actions: a ? [["save", "Зберегти"], ["delete", "Видалити", "danger"]] : [["save", "Додати"]],
+		validate: (act, v) => act === "delete" ? "" : (a || v.name ? "" : "Впиши назву") || (v.amount !== "" && num(v.amount) >= 0 ? "" : "Вкажи залишок, 0 або більше"),
+	});
+	if (!res) return;
+	if (res.act === "delete") {
+		if (!confirm(`Видалити рахунок «${a.name}»?`)) return;
+		return mutate(() => state.lines.splice(idx, 1));
+	}
+	const v = res.values;
+	const parts = [(a ? a.name : v.name).replace(/\|/g, "/"), `${fileNum(num(v.amount))} ${v.cur}`];
+	if (v.credit) parts.push("кредит");
+	parts.push(`станом ${v.date}`);
+	mutate(() => { if (a) state.lines[idx] = parts.join(" | "); else appendToSection("accounts", "", parts.join(" | ")); });
+	toast("Залишок оновлено");
 }
 
 /** Fetch current rates for every currency used in the plan and write them to @rates. */
@@ -1560,7 +1803,6 @@ function viewMoney() {
 			<div class="bar"><i class="${s > limit ? "over" : ""}" style="width:${pct}%"></i></div></div>`;
 	}).join("");
 	const unbudgeted = [...byCat.entries()].sort((a, b) => b[1] - a[1]);
-	const cats = [...new Set([...budget.items.map(i => i.cat), ...tx.map(x => x.t.cat)])];
 	const txRows = [...tx].sort((a, b) => a.t.date === b.t.date ? b.idx - a.idx : a.t.date < b.t.date ? 1 : -1).map(({ idx, t }) =>
 		`<div class="tx" data-tx="${idx}"><span class="d">${Number(t.date.slice(8))}</span>
 			<span class="w"><span class="chip">${esc(t.cat)}</span> ${esc(t.note)}</span>
@@ -1600,20 +1842,21 @@ function viewMoney() {
 	const bills = upcomingBills(new Date(), 45);
 	const bills30 = upcomingBills(new Date(), 30).filter(b => !b.info && !b.optional && b.amount !== null).reduce((s, b) => s + B(b.amount, b.cur), 0);
 	return `
-		${now ? `<section class="block">
+		<section class="block">
 			<div class="kpis" style="grid-template-columns:1fr 1fr">
 				<div><span>Мої гроші зараз</span><b class="${now.total < 0 ? "warn" : ""}">${fmt(now.total)} ${R.base}</b></div>
 				<div><span>Вистачить при бюджеті</span><b class="${runway !== null && runway < 2 ? "warn" : ""}">${runway === null ? "—" : runway >= 24 ? "24+ міс" : `≈ ${fmt(runway)} міс`}</b></div>
 			</div>
-			<div class="hint" style="margin-top:6px">${accounts.map(a => `${esc(a.name)} ${fmt(a.amount, a.cur)}${a.credit ? " (кредит)" : ""}`).join(" · ")}
-				${now.asOf ? ` · станом ${now.asOf}, далі за записами` : ""}${monthNeed ? ` · бюджет ${fmt(monthNeed)}/міс` : " · задай бюджет, щоб бачити запас"}
+			${accounts.map(a => `<div class="tx" data-acc="${a.idx}"><span class="w">${esc(a.name)}${a.credit ? ' <span class="chip">кредит</span>' : ""}<br><span class="hint">${a.asOf ? "станом " + a.asOf : "без дати"}</span></span><span class="a">${fmt(a.amount, a.cur)}</span></div>`).join("") || '<div class="hint">Додай рахунки: картки й готівку з поточним залишком.</div>'}
+			<div class="row"><button type="button" data-mact="acc">+ Рахунок</button></div>
+			<div class="hint" style="margin-top:6px">${now && now.asOf ? `Залишки станом ${now.asOf}, далі за записами` : ""}${monthNeed ? ` · бюджет ${fmt(monthNeed)}/міс` : " · задай бюджет, щоб бачити запас"}
 				${creditFree ? `<br>Кредитний ліміт ${fmt(creditFree)} ${R.base} не рахується як твої гроші.` : ""}
-				${now.unknown.length ? `<br><span class="warn">Немає курсу: ${esc(now.unknown.join(", "))}</span>` : ""}</div>
-		</section>` : ""}
+				${now && now.unknown.length ? `<br><span class="warn">Немає курсу: ${esc(now.unknown.join(", "))}</span>` : ""}</div>
+		</section>
 		<section class="block">
 			<h2>Платежі на 45 днів <span>${bills30 ? `30 днів: ${fmt(bills30)} ${R.base}` : ""}</span></h2>
 			${bills.map(b => billRow(b, R)).join("") || '<div class="hint">Додай обовʼязкові платежі, і тут буде календар.</div>'}
-			<form class="add" data-money="bill"><input placeholder="Назва | 19.90 EUR | щомісяця 25 · кожні 31 дн з 2026-11-10" autocomplete="off" enterkeyhint="done"><button type="submit" aria-label="Додати">+</button></form>
+			<div class="row"><button type="button" data-mact="bill">+ Платіж у календар</button></div>
 		</section>
 		<section class="block">
 			<div class="kpis">
@@ -1622,18 +1865,14 @@ function viewMoney() {
 				<div><span>Залишок</span><b class="${income - spent < 0 ? "warn" : ""}">${fmt(income - spent)}</b></div>
 			</div>
 			<div class="hint" style="margin-top:6px">За ${MONTHS[d.getMonth()]}, у ${R.base}${income > 0 ? ` · відкладено ${Math.round((income - spent) / income * 100)}% доходу` : ""}${missing.size ? ` · <span class="warn">немає курсу: ${esc([...missing].join(", "))}</span>` : ""}</div>
-			<form class="add" data-money="tx">
-				<input placeholder="350 Їжа Сільпо · +20000 Дохід · 12 EUR Підписки" autocomplete="off" enterkeyhint="done">
-				<button type="submit" class="primary" aria-label="Додати">+</button>
-			</form>
-			${cats.length ? `<div class="habits" style="margin-top:8px">${cats.map(c => `<button type="button" data-catpick="${esc(c)}">${esc(c)}</button>`).join("")}</div>` : ""}
+			<div class="mbtns"><button type="button" class="primary" data-mact="out">− Витрата</button><button type="button" data-mact="in">+ Дохід</button></div>
 		</section>
 		<section class="block">
 			<h2>Бюджет <span>${budgetTotal ? `${fmt(spent)} / ${fmt(budgetTotal)}` : ""}</span></h2>
 			${budget.id && budget.id !== mid ? `<div class="hint">Перенесено з ${budget.id}. Зміна створить бюджет цього місяця.</div>` : ""}
 			${budgetRows || '<div class="hint">Розпиши місяць наперед: категорія і ліміт.</div>'}
 			${unbudgeted.length ? `<div class="hint" style="margin-top:8px">Поза бюджетом: ${unbudgeted.map(([c, v]) => `${esc(c)} ${fmt(v)}`).join(" · ")}</div>` : ""}
-			<form class="add" data-money="budget"><input placeholder="Категорія ліміт, напр. Їжа 6000" autocomplete="off" enterkeyhint="done"><button type="submit" aria-label="Додати">+</button></form>
+			<div class="row"><button type="button" data-mact="budget">+ Категорія</button></div>
 		</section>
 		<section class="block">
 			<h2>Записи <span>${tx.length}</span></h2>
@@ -1643,7 +1882,8 @@ function viewMoney() {
 			<h2>Борги <span>${owe.length ? fmt(oweTotal) + " " + R.base : ""}</span></h2>
 			${owe.map(debtRow).join("") || '<div class="hint">Боргів немає.</div>'}
 			${owed.length ? `<div class="hint" style="margin-top:8px">Мені винні:</div>${owed.map(debtRow).join("")}` : ""}
-			<form class="add" data-money="debt"><input placeholder="Назва | 500 USD | 20% | до 2027-01-01" autocomplete="off" enterkeyhint="done"><button type="submit" aria-label="Додати">+</button></form>
+			<div class="row"><button type="button" data-mact="debt">+ Борг</button></div>
+			<div class="hint" style="margin-top:6px">Тап по боргу — записати платіж (частину або повністю) чи нараховані відсотки.</div>
 		</section>
 		<section class="block">
 			<h2>Відкладати під цілі <span>${perMonth ? `≈ ${fmt(perMonth)} ${R.base}/міс` : ""}</span></h2>
@@ -1795,21 +2035,22 @@ document.getElementById("main").addEventListener("click", async e => {
 	if (goweek) { state.cursor = parseDate(goweek.dataset.goweek); state.tab = "week"; return render(); }
 	const gotab = t.closest("[data-gotab]");
 	if (gotab) { if (gotab.dataset.wscreen) Words.open(gotab.dataset.wscreen); state.tab = gotab.dataset.gotab; render(); return scrollTo(0, 0); }
-	const catPick = t.closest("[data-catpick]");
-	if (catPick) {
-		const input = document.querySelector('form[data-money="tx"] input');
-		const words = input.value.trim().split(/\s+/).filter(Boolean);
-		input.value = (words.length ? words.join(" ") + " " : "") + catPick.dataset.catpick + " ";
-		return input.focus();
+	const mact = t.closest("[data-mact]");
+	if (mact) {
+		const k = mact.dataset.mact;
+		if (k === "out" || k === "in") return txForm(null, k === "in" ? 1 : -1);
+		return { bill: () => billEditForm(), budget: () => budgetForm(), debt: () => debtEditForm(), acc: () => accountForm() }[k]?.();
 	}
+	const accRow = t.closest("[data-acc]");
+	if (accRow) return accountForm(Number(accRow.dataset.acc));
 	const billEl = t.closest("[data-bill]");
 	if (billEl) return payBill(Number(billEl.dataset.bill), billEl.dataset.billdate);
 	const txRow = t.closest("[data-tx]");
-	if (txRow) return editTransaction(Number(txRow.dataset.tx));
+	if (txRow) return txForm(Number(txRow.dataset.tx));
 	const debtRow = t.closest("[data-debt]");
-	if (debtRow) return debtActions(Number(debtRow.dataset.debt));
+	if (debtRow) return debtForm(Number(debtRow.dataset.debt));
 	const budgetRow = t.closest("[data-budgetcat]");
-	if (budgetRow) return editBudget(budgetRow.dataset.budgetcat);
+	if (budgetRow) return budgetForm(budgetRow.dataset.budgetcat);
 	const delhabit = t.closest("[data-delhabit]");
 	if (delhabit) return mutate(() => state.lines.splice(Number(delhabit.dataset.delhabit), 1));
 	switch (t.id) {
@@ -1835,7 +2076,6 @@ document.getElementById("main").addEventListener("click", async e => {
 document.getElementById("main").addEventListener("submit", e => {
 	e.preventDefault();
 	if (e.target.id === "syncForm") return saveSyncSettings(e.target);
-	if (e.target.dataset.money) return submitMoneyForm(e.target);
 	const form = e.target, input = form.querySelector("input");
 	const value = input.value.trim();
 	if (!value) return;
