@@ -123,6 +123,9 @@ details summary { cursor: pointer; }
 .ferr { margin: 0 0 10px; font-size: 14px; }
 .mbtns { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-top: 10px; }
 .mbtns button { padding: 12px; font-size: 16px; }
+.phist { margin-top: 8px; font-size: 13px; display: grid; gap: 2px; }
+.phist div { display: grid; grid-template-columns: 84px 80px 1fr; gap: 6px; color: var(--muted); }
+.phist div span:nth-child(2) { font-family: var(--mono); color: var(--ink); text-align: right; }
 .fsheet textarea { width: 100%; padding: 10px 12px; border: 1px solid var(--line); border-radius: 10px; background: var(--bg); font: inherit; font-size: 15px; resize: vertical; }
 .mnote { display: block; margin-top: 4px; padding-left: 8px; border-left: 3px solid var(--accent-soft); font-size: 13px; color: var(--ink); opacity: .85; white-space: normal; }
 #syncForm { padding-top: 10px; }
@@ -1222,10 +1225,12 @@ function listDebts() {
 				paid: 0,
 				accrued: 0,
 				notes: [],
+				payments: [],
 			};
 			out.push(cur);
 		} else if (cur && PAYMENT_RE.test(line)) {
-			const v = line.match(PAYMENT_RE)[2];
+			const pm = line.match(PAYMENT_RE), v = pm[2];
+			cur.payments.push({ date: pm[1], amount: num(v.replace(/^\+/, "")), interest: v.startsWith("+"), text: (pm[4] || "").trim() });
 			if (v.startsWith("+")) cur.accrued += num(v.slice(1));
 			else cur.paid += num(v);
 			cur.lastIdx = i;
@@ -1591,12 +1596,13 @@ async function debtForm(idx) {
 	const interest = f ? Math.round(f.interest * 100) / 100 : 0;
 	const res = await formSheet({
 		title: d.name,
-		sub: `лишилось <b>${esc(fmt(d.remaining, d.cur))}</b>${d.paid ? ` · сплачено ${esc(fmt(d.paid, d.cur))}` : ""}${d.receivable ? " · це мені винні" : ""}${d.notes.length ? `<div class="mnote">${d.notes.map(esc).join("<br>")}</div>` : ""}`,
+		sub: `лишилось <b>${esc(fmt(d.remaining, d.cur))}</b>${d.paid ? ` · сплачено ${esc(fmt(d.paid, d.cur))}` : ""}${d.receivable ? " · це мені винні" : ""}${d.notes.length ? `<div class="mnote">${d.notes.map(esc).join("<br>")}</div>` : ""}${d.payments.length ? `<div class="phist">${d.payments.slice(-6).reverse().map(p => `<div><span>${esc(p.date)}</span><span>${p.interest ? "+" : "−"}${esc(fmt(p.amount))}</span><span>${esc(p.text || (p.interest ? "відсотки" : ""))}</span></div>`).join("")}</div>` : ""}`,
 		fields: [
 			{ name: "kind", type: "seg", value: "pay", options: [["pay", d.receivable ? "Мені повернули" : "Платіж"], ["interest", "Банк нарахував відсотки"]] },
 			{ name: "amount", label: "Сума", type: "amount", value: "", cur: { name: "cur", value: d.cur, options: [d.cur] },
 				quick: [[`Повністю ${fmt(d.remaining)}`, fileNum(d.remaining)], ...(interest ? [[`Відсотки за місяць ≈ ${fmt(interest)}`, fileNum(interest)]] : []), ...(d.plan ? [[`За планом ${fmt(d.plan)}`, fileNum(d.plan)]] : [])] },
 			{ name: "date", label: "Дата", type: "date", value: isoDate(new Date()) },
+			{ name: "comment", label: "Коментар до платежу (необовʼязково)", type: "text", value: "", placeholder: "з якої картки, за що, домовленість…" },
 			{ name: "cash", type: "check", value: true, text: d.receivable ? "Записати як дохід у «Гроші»" : "Записати як витрату в «Гроші» (категорія «Борги»)", show: v => v.kind === "pay" },
 		],
 		actions: [["save", "Записати"], ["edit", "Редагувати борг"], ["delete", "Видалити борг", "danger"]],
@@ -1610,15 +1616,17 @@ async function debtForm(idx) {
 	}
 	const v = res.values, amount = formAmount(v.amount);
 	if (v.kind === "interest") {
-		mutate(() => state.lines.splice(d.lastIdx + 1, 0, `  ${v.date} +${fileNum(amount)} ${d.cur} відсотки`));
+		const note = (v.comment || "відсотки").replace(/\|/g, "/");
+		mutate(() => state.lines.splice(d.lastIdx + 1, 0, `  ${v.date} +${fileNum(amount)} ${d.cur} ${note}`));
 		return toast(`Борг виріс до ${fmt(d.remaining + amount, d.cur)}`);
 	}
 	if (amount > d.remaining + 0.005 && !confirm(`Сума більша за залишок (${fmt(d.remaining, d.cur)}). Все одно записати?`)) return;
 	const closed = d.remaining - amount <= 0.005;
 	mutate(() => {
-		state.lines.splice(d.lastIdx + 1, 0, `  ${v.date} ${fileNum(amount)} ${d.cur}`);
+		const comment = (v.comment || "").replace(/\|/g, "/");
+		state.lines.splice(d.lastIdx + 1, 0, `  ${v.date} ${fileNum(amount)} ${d.cur}${comment ? " " + comment : ""}`);
 		if (closed) state.lines[d.idx] = taskToLine({ ...d.el, state: "done" });
-		if (v.cash) appendToSection("money", v.date.slice(0, 7), moneyToLine({ date: v.date, amount: d.receivable ? amount : -amount, cur: d.cur, cat: "Борги", note: d.name }));
+		if (v.cash) appendToSection("money", v.date.slice(0, 7), moneyToLine({ date: v.date, amount: d.receivable ? amount : -amount, cur: d.cur, cat: "Борги", note: d.name + (comment ? " — " + comment : "") }));
 	});
 	toast(closed ? "Борг закрито 🎉" : `Записано. Лишилось ${fmt(d.remaining - amount, d.cur)}`);
 }
@@ -1676,6 +1684,7 @@ async function payBill(idx, date) {
 		fields: [
 			{ name: "amount", label: "Сплачено", type: "amount", value: b.amount !== null ? fileNum(b.amount) : "", cur: { name: "cur", value: b.cur || R.base, options: currencyOptions([b.cur]) } },
 			{ name: "date", label: "Дата оплати", type: "date", value: isoDate(new Date()) },
+			{ name: "comment", label: "Коментар (необовʼязково)", type: "text", value: "", placeholder: "з якої картки, номер чека…" },
 		],
 		actions: [["pay", "Записати оплату"], ["edit", "Редагувати платіж"]],
 		validate: (act, v) => act === "pay" ? needAmount(v) : "",
@@ -1683,7 +1692,7 @@ async function payBill(idx, date) {
 	if (!res) return;
 	if (res.act === "edit") return billEditForm(idx);
 	const v = res.values;
-	mutate(() => appendToSection("money", v.date.slice(0, 7), moneyToLine({ date: v.date, amount: -formAmount(v.amount), cur: v.cur, cat: b.cat, note: b.name })));
+	mutate(() => appendToSection("money", v.date.slice(0, 7), moneyToLine({ date: v.date, amount: -formAmount(v.amount), cur: v.cur, cat: b.cat, note: b.name + (v.comment ? " — " + v.comment.replace(/\|/g, "/") : "") })));
 	toast("Оплату записано");
 }
 
