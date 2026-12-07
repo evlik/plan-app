@@ -12,7 +12,7 @@
 .wi-settings { --i: url(icons/settings.svg); } .wi-translate { --i: url(icons/translate.svg); }
 .wi-stats { --i: url(icons/stats.svg); }
 
-.w { min-height: calc(100dvh - 200px); }
+#wRoot { min-height: calc(100dvh - 200px); }
 .w-bar { display: flex; align-items: center; gap: 2px; min-height: 40px; }
 .w-bar .sp { flex: 1; }
 .w-ibtn { border: 0; background: transparent; padding: 8px; color: var(--muted); border-radius: 10px; line-height: 0; }
